@@ -377,7 +377,6 @@ export const payments = sqliteTable("payments", {
     .notNull()
     .$defaultFn(() => new Date().toISOString()),
 });
-
 /*
  * =========================================================
  * Order Items
@@ -394,12 +393,17 @@ export const orderItems = sqliteTable("order_items", {
     .notNull()
     .references(
       () => orders.id,
+      {
+        onDelete: "cascade",
+      },
     ),
 
   productId: integer("product_id")
-    .notNull()
     .references(
       () => products.id,
+      {
+        onDelete: "set null",
+      },
     ),
 
   /*

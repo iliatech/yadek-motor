@@ -1,6 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { desc, eq } from "drizzle-orm";
-import { mkdir, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  writeFile,
+  unlink,
+} from "node:fs/promises";
 import { join } from "node:path";
 
 import { db } from "@/db";
@@ -10,339 +14,402 @@ import {
 } from "@/db/schema";
 import { requireAdmin } from "@/lib/auth";
 
-const MAX_IMAGE_SIZE =
-  5 * 1024 * 1024;
+/*
+ * =========================================================
+ * Configuration
+ * =========================================================
+ */
 
-const ALLOWED_IMAGE_TYPE =
-  "image/webp";
+const MAX_IMAGE_SIZE = 5 * 1024 * 1024;
 
-type AdminAuthResult =
-  | {
-      authenticated: false;
-      authorized: false;
-    }
-  | {
-      authenticated: true;
-      authorized: false;
-    }
-  | {
-      authenticated: true;
-      authorized: true;
-    };
+const ALLOWED_IMAGE_TYPE = "image/webp";
+
+/*
+ * =========================================================
+ * Errors
+ * =========================================================
+ */
+
+class UploadError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+    public readonly status: number,
+  ) {
+    super(message);
+    this.name = "UploadError";
+  }
+}
+
+/*
+ * =========================================================
+ * Admin Authentication
+ * =========================================================
+ */
 
 async function requireAdminResponse(
   request: Request,
-) {
-  const auth =
-    (await requireAdmin(
-      request,
-    )) as AdminAuthResult;
+): Promise<Response | null> {
+  const admin = await requireAdmin(request);
 
-  if (!auth.authenticated) {
-    return {
-      ok: false as const,
-      response: Response.json(
-        {
-          success: false,
-          error:
-            "احراز هویت لازم است.",
-        },
-        {
-          status: 401,
-        },
-      ),
-    };
+  if (!admin.authenticated) {
+    return Response.json(
+      {
+        success: false,
+        message: "احراز هویت لازم است.",
+      },
+      {
+        status: 401,
+      },
+    );
   }
 
-  if (!auth.authorized) {
-    return {
-      ok: false as const,
-      response: Response.json(
-        {
-          success: false,
-          error:
-            "دسترسی به این بخش مجاز نیست.",
-        },
-        {
-          status: 403,
-        },
-      ),
-    };
+  if (!admin.authorized) {
+    return Response.json(
+      {
+        success: false,
+        message: "دسترسی به این بخش مجاز نیست.",
+      },
+      {
+        status: 403,
+      },
+    );
   }
 
-  return {
-    ok: true as const,
-    auth,
-  };
+  return null;
 }
+
+/*
+ * =========================================================
+ * Parse Product ID
+ * =========================================================
+ */
 
 function parseProductId(
   value: FormDataEntryValue | null,
-) {
-  if (
-    typeof value !== "string"
-  ) {
-    return NaN;
+): number | null {
+  if (typeof value !== "string") {
+    return null;
   }
 
-  const normalized =
-    value
-      .trim()
-      .replace(
-        /[۰-۹]/g,
-        (digit) =>
-          String(
-            "۰۱۲۳۴۵۶۷۸۹".indexOf(
-              digit,
-            ),
-          ),
-      )
-      .replace(
-        /[٠-٩]/g,
-        (digit) =>
-          String(
-            "٠١٢٣٤٥٦٧٨٩".indexOf(
-              digit,
-            ),
-          ),
-      );
+  const normalized = value
+    .trim()
+    .replace(
+      /[۰-۹]/g,
+      (digit) =>
+        String("۰۱۲۳۴۵۶۷۸۹".indexOf(digit)),
+    )
+    .replace(
+      /[٠-٩]/g,
+      (digit) =>
+        String("٠١٢٣٤٥٦٧٨٩".indexOf(digit)),
+    );
 
   if (!/^\d+$/.test(normalized)) {
-    return NaN;
+    return null;
   }
 
-  const id = Number(
-    normalized,
-  );
+  const id = Number(normalized);
 
   if (
     !Number.isSafeInteger(id) ||
     id <= 0
   ) {
-    return NaN;
+    return null;
   }
 
   return id;
 }
+
+/*
+ * =========================================================
+ * Validate WebP Signature
+ * =========================================================
+ */
+
+function isValidWebP(
+  buffer: Buffer,
+): boolean {
+  if (buffer.length < 12) {
+    return false;
+  }
+
+  return (
+    buffer.toString("ascii", 0, 4) === "RIFF" &&
+    buffer.toString("ascii", 8, 12) === "WEBP"
+  );
+}
+
+/*
+ * =========================================================
+ * File Path
+ * =========================================================
+ */
+
+function getUploadDirectory(
+  productId: number,
+): string {
+  return join(
+    process.cwd(),
+    "uploads",
+    "products",
+    String(productId),
+  );
+}
+
+function getImageFilePath(
+  productId: number,
+  imageId: number,
+): string {
+  return join(
+    getUploadDirectory(productId),
+    `${imageId}.webp`,
+  );
+}
+
+/*
+ * =========================================================
+ * Delete File
+ * =========================================================
+ */
+
+async function cleanupImageFile(
+  filePath: string,
+): Promise<void> {
+  try {
+    await unlink(filePath);
+  } catch (error) {
+    const fsError =
+      error as NodeJS.ErrnoException;
+
+    if (fsError.code === "ENOENT") {
+      return;
+    }
+
+    console.error(
+      "PRODUCT_IMAGE_CLEANUP_ERROR:",
+      filePath,
+      error,
+    );
+  }
+}
+
+/*
+ * =========================================================
+ * Check Product
+ * =========================================================
+ */
+
+function ensureProductExists(
+  productId: number,
+): void {
+  const product = db
+    .select({
+      id: products.id,
+    })
+    .from(products)
+    .where(eq(products.id, productId))
+    .get();
+
+  if (!product) {
+    throw new UploadError(
+      "PRODUCT_NOT_FOUND",
+      "محصول موردنظر پیدا نشد.",
+      404,
+    );
+  }
+}
+
+/*
+ * =========================================================
+ * Rollback Image Record
+ * =========================================================
+ */
+
+function cleanupImageRecord(
+  productId: number,
+  imageId: number,
+): void {
+  try {
+    db.delete(productImages)
+      .where(eq(productImages.id, imageId))
+      .run();
+  } catch (error) {
+    console.error(
+      "PRODUCT_IMAGE_RECORD_CLEANUP_ERROR:",
+      productId,
+      imageId,
+      error,
+    );
+  }
+}
+
+/*
+ * =========================================================
+ * Route
+ * =========================================================
+ */
 
 export const Route = createFileRoute(
   "/api/admin/uploads/products",
 )({
   server: {
     handlers: {
-      POST: async ({
-        request,
-      }) => {
-        /*
-         * =====================================================
-         * Admin Authentication
-         * =====================================================
-         */
-
-        const admin =
-          await requireAdminResponse(
-            request,
-          );
-
-        if (!admin.ok) {
-          return admin.response;
-        }
+      POST: async ({ request }) => {
+        let createdImageId: number | null = null;
+        let createdFilePath: string | null = null;
 
         try {
           /*
-           * ===================================================
-           * Content Type
-           * ===================================================
+           * ===============================================
+           * Admin Authentication
+           * ===============================================
+           */
+
+          const adminError =
+            await requireAdminResponse(request);
+
+          if (adminError) {
+            return adminError;
+          }
+
+          /*
+           * ===============================================
+           * Validate Content Type
+           * ===============================================
            */
 
           const contentType =
-            request.headers.get(
-              "content-type",
-            ) ?? "";
+            request.headers.get("content-type") ?? "";
 
           if (
             !contentType
               .toLowerCase()
-              .startsWith(
-                "multipart/form-data",
-              )
+              .startsWith("multipart/form-data")
           ) {
-            return Response.json(
-              {
-                success: false,
-                message:
-                  "فرمت درخواست آپلود معتبر نیست.",
-              },
-              {
-                status: 400,
-              },
+            throw new UploadError(
+              "INVALID_CONTENT_TYPE",
+              "فرمت درخواست آپلود معتبر نیست.",
+              400,
             );
           }
 
           /*
-           * ===================================================
-           * FormData
-           * ===================================================
+           * ===============================================
+           * Read Form Data
+           * ===============================================
            */
 
-          const formData =
-            await request.formData();
+          let formData: FormData;
 
-          const productId =
-            parseProductId(
-              formData.get(
-                "productId",
-              ),
+          try {
+            formData = await request.formData();
+          } catch {
+            throw new UploadError(
+              "INVALID_FORM_DATA",
+              "اطلاعات ارسالی معتبر نیست.",
+              400,
             );
+          }
 
-          const file =
-            formData.get("file");
+          const productId = parseProductId(
+            formData.get("productId"),
+          );
+
+          const file = formData.get("file");
 
           /*
-           * ===================================================
+           * ===============================================
            * Validate Product ID
-           * ===================================================
+           * ===============================================
            */
 
-          if (
-            !Number.isInteger(
-              productId,
-            ) ||
-            productId <= 0
-          ) {
-            return Response.json(
-              {
-                success: false,
-                message:
-                  "شناسه محصول معتبر نیست.",
-              },
-              {
-                status: 400,
-              },
+          if (!productId) {
+            throw new UploadError(
+              "INVALID_PRODUCT_ID",
+              "شناسه محصول معتبر نیست.",
+              400,
             );
           }
 
           /*
-           * ===================================================
+           * ===============================================
            * Validate File
-           * ===================================================
+           * ===============================================
            */
 
           if (!(file instanceof File)) {
-            return Response.json(
-              {
-                success: false,
-                message:
-                  "فایل تصویر ارسال نشده است.",
-              },
-              {
-                status: 400,
-              },
+            throw new UploadError(
+              "FILE_NOT_FOUND",
+              "فایل تصویر ارسال نشده است.",
+              400,
             );
           }
 
-          if (
-            file.size <= 0
-          ) {
-            return Response.json(
-              {
-                success: false,
-                message:
-                  "فایل تصویر خالی است.",
-              },
-              {
-                status: 400,
-              },
+          if (file.size <= 0) {
+            throw new UploadError(
+              "EMPTY_FILE",
+              "فایل تصویر خالی است.",
+              400,
             );
           }
 
-          if (
-            file.size >
-            MAX_IMAGE_SIZE
-          ) {
-            return Response.json(
-              {
-                success: false,
-                message:
-                  "حجم تصویر نباید بیشتر از ۵ مگابایت باشد.",
-              },
-              {
-                status: 413,
-              },
+          if (file.size > MAX_IMAGE_SIZE) {
+            throw new UploadError(
+              "FILE_TOO_LARGE",
+              "حجم تصویر نباید بیشتر از ۵ مگابایت باشد.",
+              413,
+            );
+          }
+
+          if (file.type !== ALLOWED_IMAGE_TYPE) {
+            throw new UploadError(
+              "INVALID_IMAGE_TYPE",
+              "فایل تصویر باید WebP باشد.",
+              400,
             );
           }
 
           /*
-           * ===================================================
-           * فقط WebP
-           * ===================================================
+           * ===============================================
+           * Read and Validate Image
+           * ===============================================
            */
 
-          if (
-            file.type !==
-            ALLOWED_IMAGE_TYPE
-          ) {
-            return Response.json(
-              {
-                success: false,
-                message:
-                  "فایل تصویر باید WebP باشد.",
-              },
-              {
-                status: 400,
-              },
+          const imageBuffer = Buffer.from(
+            await file.arrayBuffer(),
+          );
+
+          if (!isValidWebP(imageBuffer)) {
+            throw new UploadError(
+              "INVALID_WEBP_FILE",
+              "محتوای فایل WebP معتبر نیست.",
+              400,
             );
           }
 
           /*
-           * ===================================================
+           * ===============================================
            * Check Product
-           * ===================================================
+           * ===============================================
            */
 
-          const productRows =
-            await db
-              .select({
-                id: products.id,
-                image:
-                  products.image,
-              })
-              .from(products)
-              .where(
-                eq(
-                  products.id,
-                  productId,
-                ),
-              )
-              .limit(1);
-
-          const product =
-            productRows[0];
-
-          if (!product) {
-            return Response.json(
-              {
-                success: false,
-                message:
-                  "محصول موردنظر پیدا نشد.",
-              },
-              {
-                status: 404,
-              },
-            );
-          }
+          ensureProductExists(productId);
 
           /*
-           * ===================================================
-           * Find Next Sort Order
-           * ===================================================
+           * ===============================================
+           * Create Image Record
+           * ===============================================
            */
 
-          const lastImageRows =
-            await db
+          const now = new Date().toISOString();
+
+          const inserted = db.transaction(() => {
+            ensureProductExists(productId);
+
+            const lastImage = db
               .select({
-                sortOrder:
-                  productImages.sortOrder,
+                sortOrder: productImages.sortOrder,
               })
               .from(productImages)
               .where(
@@ -352,35 +419,16 @@ export const Route = createFileRoute(
                 ),
               )
               .orderBy(
-                desc(
-                  productImages.sortOrder,
-                ),
+                desc(productImages.sortOrder),
               )
-              .limit(1);
+              .limit(1)
+              .get();
 
-          const lastImage =
-            lastImageRows[0];
-
-          const sortOrder =
-            lastImage
-              ? Number(
-                  lastImage.sortOrder,
-                ) + 1
+            const sortOrder = lastImage
+              ? lastImage.sortOrder + 1
               : 0;
 
-          /*
-           * ===================================================
-           * Insert Metadata First
-           *
-           * image بعد از ساخت ID ساخته می‌شود.
-           * ===================================================
-           */
-
-          const now =
-            new Date().toISOString();
-
-          const insertedRows =
-            await db
+            const image = db
               .insert(productImages)
               .values({
                 productId,
@@ -391,141 +439,138 @@ export const Route = createFileRoute(
               })
               .returning({
                 id: productImages.id,
-                productId:
-                  productImages.productId,
-                sortOrder:
-                  productImages.sortOrder,
-              });
+                sortOrder: productImages.sortOrder,
+              })
+              .get();
 
-          const inserted =
-            insertedRows[0];
+            if (!image) {
+              throw new Error(
+                "PRODUCT_IMAGE_INSERT_FAILED",
+              );
+            }
 
-          if (!inserted) {
-            throw new Error(
-              "PRODUCT_IMAGE_INSERT_FAILED",
-            );
-          }
+            return image;
+          });
 
-          const imageId =
-            Number(
-              inserted.id,
-            );
+          createdImageId = inserted.id;
 
-          if (
-            !Number.isInteger(
-              imageId,
-            ) ||
-            imageId <= 0
-          ) {
-            throw new Error(
-              "INVALID_IMAGE_ID",
-            );
-          }
+          const imageId = inserted.id;
 
           /*
-           * ===================================================
+           * ===============================================
            * Public Image URL
-           * ===================================================
+           * ===============================================
            */
 
           const imageUrl =
             `/api/products/images/${imageId}`;
 
           /*
-           * ===================================================
-           * Local Filesystem Storage
-           *
-           * فایل واقعی در دیسک محلی ذخیره می‌شود:
-           * ./uploads/products/${productId}/${imageId}.webp
-           * ===================================================
+           * ===============================================
+           * Create Upload Directory
+           * ===============================================
            */
 
-          const uploadDir = join(
-            process.cwd(),
-            "uploads",
-            "products",
-            String(productId),
+          const uploadDir =
+            getUploadDirectory(productId);
+
+          await mkdir(uploadDir, {
+            recursive: true,
+          });
+
+          const filePath = getImageFilePath(
+            productId,
+            imageId,
           );
 
-          await mkdir(uploadDir, { recursive: true });
-
-          const filePath = join(uploadDir, `${imageId}.webp`);
-          const imageBuffer = Buffer.from(await file.arrayBuffer());
-
-          try {
-            await writeFile(filePath, imageBuffer);
-          } catch (fsError) {
-            console.error(
-              "PRODUCT_IMAGE_DISK_UPLOAD_ERROR:",
-              fsError,
-            );
-
-            /*
-             * ذخیره‌سازی ناموفق بود؛ رکورد دیتابیس را پاک می‌کنیم
-             */
-            await db
-              .delete(
-                productImages,
-              )
-              .where(
-                eq(
-                  productImages.id,
-                  imageId,
-                ),
-              );
-
-            throw new Error(
-              "IMAGE_STORAGE_FAILED",
-            );
-          }
-
           /*
-           * ===================================================
-           * Update Image URL in Database
-           * ===================================================
+           * ===============================================
+           * Save Physical Image
+           * ===============================================
            */
 
-          await db
-            .update(productImages)
-            .set({
-              image: imageUrl,
-              updatedAt: now,
-            })
-            .where(
-              eq(
-                productImages.id,
-                imageId,
-              ),
-            );
+          await writeFile(
+            filePath,
+            imageBuffer,
+            {
+              flag: "wx",
+            },
+          );
+
+          createdFilePath = filePath;
 
           /*
-           * ===================================================
-           * First Image = Primary Image
-           * ===================================================
+           * ===============================================
+           * Finalize Database Transaction
+           * ===============================================
            */
 
-          if (
-            sortOrder === 0 ||
-            !product.image
-          ) {
-            await db
-              .update(products)
+          const result = db.transaction(() => {
+            ensureProductExists(productId);
+
+            const updated = db
+              .update(productImages)
               .set({
                 image: imageUrl,
-                updatedAt: now,
+                updatedAt: new Date().toISOString(),
               })
+              .where(eq(productImages.id, imageId))
+              .run();
+
+            if (updated.changes !== 1) {
+              throw new Error(
+                "PRODUCT_IMAGE_UPDATE_FAILED",
+              );
+            }
+
+            /*
+             * =============================================
+             * Synchronize Primary Image
+             * =============================================
+             */
+
+            const firstImage = db
+              .select({
+                id: productImages.id,
+                image: productImages.image,
+              })
+              .from(productImages)
               .where(
                 eq(
-                  products.id,
+                  productImages.productId,
                   productId,
                 ),
+              )
+              .orderBy(
+                productImages.sortOrder,
+                productImages.id,
+              )
+              .limit(1)
+              .get();
+
+            if (!firstImage) {
+              throw new Error(
+                "PRIMARY_IMAGE_NOT_FOUND",
               );
-          }
+            }
+
+            db.update(products)
+              .set({
+                image: firstImage.image,
+                updatedAt: new Date().toISOString(),
+              })
+              .where(eq(products.id, productId))
+              .run();
+
+            return {
+              isPrimary: firstImage.id === imageId,
+            };
+          });
 
           /*
-           * ===================================================
-           * Success
-           * ===================================================
+           * ===============================================
+           * Upload Completed
+           * ===============================================
            */
 
           return Response.json({
@@ -533,14 +578,64 @@ export const Route = createFileRoute(
             productId,
             imageId,
             image: imageUrl,
-            fileName:
-              `${imageId}.webp`,
-            sortOrder,
-            isPrimary:
-              sortOrder === 0 ||
-              !product.image,
+            fileName: `${imageId}.webp`,
+            sortOrder: inserted.sortOrder,
+            isPrimary: result.isPrimary,
           });
         } catch (error) {
+          /*
+           * ===============================================
+           * Cleanup Failed Upload
+           * ===============================================
+           */
+
+          if (createdImageId !== null) {
+            try {
+              db.delete(productImages)
+                .where(
+                  eq(
+                    productImages.id,
+                    createdImageId,
+                  ),
+                )
+                .run();
+            } catch (cleanupError) {
+              console.error(
+                "PRODUCT_IMAGE_RECORD_CLEANUP_ERROR:",
+                cleanupError,
+              );
+            }
+          }
+
+          if (createdFilePath !== null) {
+            await cleanupImageFile(createdFilePath);
+          }
+
+          /*
+           * ===============================================
+           * Known Errors
+           * ===============================================
+           */
+
+          if (error instanceof UploadError) {
+            return Response.json(
+              {
+                success: false,
+                code: error.code,
+                message: error.message,
+              },
+              {
+                status: error.status,
+              },
+            );
+          }
+
+          /*
+           * ===============================================
+           * Unknown Errors
+           * ===============================================
+           */
+
           console.error(
             "POST /api/admin/uploads/products error:",
             error,
@@ -549,8 +644,7 @@ export const Route = createFileRoute(
           return Response.json(
             {
               success: false,
-              message:
-                "آپلود تصویر انجام نشد.",
+              message: "آپلود تصویر انجام نشد.",
             },
             {
               status: 500,

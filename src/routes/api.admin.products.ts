@@ -12,6 +12,7 @@ import { db } from "@/db";
 import {
   categories,
   orderItems,
+  orders,
   productImages,
   products,
 } from "@/db/schema";
@@ -2088,148 +2089,177 @@ export const Route = createFileRoute(
          DELETE /api/admin/products
          ===================================================== */
 
+      /* =====================================================
+         DELETE /api/admin/products
+         ===================================================== */
+
       DELETE: async ({ request }) => {
         const admin =
-          await requireAdminResponse(
-            request,
-          );
+          await requireAdminResponse(request);
 
         if (!admin.ok) {
           return admin.response;
         }
 
-        const url = new URL(
-          request.url,
+        const url = new URL(request.url);
+
+        const productId = parseProductId(
+          url.searchParams.get("productId"),
         );
 
-        const productId =
-          parseProductId(
-            url.searchParams.get(
-              "productId",
-            ),
-          );
-
-        if (
-          !Number.isInteger(
-            productId,
-          )
-        ) {
+        if (!Number.isInteger(productId)) {
           return Response.json(
             {
-              error:
-                "شناسه محصول نامعتبر است.",
+              success: false,
+              error: "شناسه محصول نامعتبر است.",
             },
-            {
-              status: 400,
-            },
+            { status: 400 },
           );
         }
 
         try {
-          const existingRows =
-            await db
+          const result = db.transaction((tx) => {
+            /* -----------------------------------------------
+               بررسی وجود محصول
+               ----------------------------------------------- */
+
+            const existing = tx
               .select({
                 id: products.id,
                 name: products.name,
+                image: products.image,
               })
               .from(products)
-              .where(
-                eq(
-                  products.id,
-                  productId,
-                ),
-              )
-              .limit(1);
+              .where(eq(products.id, productId))
+              .get();
 
-          const existing =
-            existingRows[0];
-
-          if (!existing) {
-            return Response.json(
-              {
-                error:
-                  "محصول پیدا نشد.",
-              },
-              {
+            if (!existing) {
+              return {
+                success: false as const,
                 status: 404,
-              },
-            );
-          }
+                error: "محصول پیدا نشد.",
+              };
+            }
 
-          /* ---------------------------------------------------
-             بررسی سابقه سفارش
-             --------------------------------------------------- */
+            /* -----------------------------------------------
+               بررسی سفارش‌های پرداخت‌نشده
+               ----------------------------------------------- */
 
-          const orderUsage =
-            await db
+            const relatedOrders = tx
               .select({
-                id: orderItems.id,
+                orderId: orders.id,
+                status: orders.status,
+                paymentStatus: orders.paymentStatus,
               })
               .from(orderItems)
-              .where(
-                eq(
-                  orderItems.productId,
-                  productId,
-                ),
+              .innerJoin(
+                orders,
+                eq(orderItems.orderId, orders.id),
               )
-              .limit(1);
+              .where(
+                eq(orderItems.productId, productId),
+              )
+              .all();
 
-          if (
-            orderUsage.length > 0
-          ) {
-            return Response.json(
-              {
-                error:
-                  "این محصول در سفارش‌های قبلی استفاده شده و قابل حذف نیست.",
-              },
-              {
+            const hasUnpaidOrders =
+              relatedOrders.some(
+                (order) =>
+                  order.paymentStatus !== "paid" &&
+                  order.status !== "cancelled",
+              );
+
+            if (hasUnpaidOrders) {
+              return {
+                success: false as const,
                 status: 409,
-              },
-            );
-          }
+                error:
+                  "این محصول در سفارش پرداخت‌نشده وجود دارد. ابتدا وضعیت سفارش را مشخص کنید.",
+              };
+            }
 
-          /* ---------------------------------------------------
-             Delete product images
-             --------------------------------------------------- */
+            /* -----------------------------------------------
+               دریافت تصاویر محصول
+               ----------------------------------------------- */
 
-          await db
-            .delete(productImages)
-            .where(
-              eq(
-                productImages.productId,
-                productId,
-              ),
-            );
-
-          /* ---------------------------------------------------
-             Delete product
-             --------------------------------------------------- */
-
-          const deleted =
-            await db
-              .delete(products)
+            const images = tx
+              .select({
+                id: productImages.id,
+                image: productImages.image,
+              })
+              .from(productImages)
               .where(
-                eq(
-                  products.id,
-                  productId,
-                ),
+                eq(productImages.productId, productId),
               )
+              .all();
+
+            /* -----------------------------------------------
+               حفظ تاریخچه سفارش‌ها
+               ----------------------------------------------- */
+
+            tx
+              .update(orderItems)
+              .set({
+                productId: null,
+              })
+              .where(
+                eq(orderItems.productId, productId),
+              )
+              .run();
+
+            /* -----------------------------------------------
+               حذف رکوردهای تصاویر
+               ----------------------------------------------- */
+
+            tx
+              .delete(productImages)
+              .where(
+                eq(productImages.productId, productId),
+              )
+              .run();
+
+            /* -----------------------------------------------
+               حذف دائمی محصول
+               ----------------------------------------------- */
+
+            const deleted = tx
+              .delete(products)
+              .where(eq(products.id, productId))
               .returning({
                 id: products.id,
-              });
+              })
+              .get();
 
-          if (
-            deleted.length === 0
-          ) {
-            throw new Error(
-              "PRODUCT_DELETE_FAILED",
+            if (!deleted) {
+              throw new Error("PRODUCT_DELETE_FAILED");
+            }
+
+            return {
+              success: true as const,
+              productId: deleted.id,
+              images: [
+                ...new Set([
+                  ...images.map((item) => item.image),
+                  ...(existing.image ? [existing.image] : []),
+                ]),
+              ],
+            };
+          }, {
+            behavior: "immediate",
+          });
+
+          if (!result.success) {
+            return Response.json(
+              {
+                success: false,
+                error: result.error,
+              },
+              { status: result.status },
             );
           }
 
           return Response.json({
             success: true,
-            message:
-              "محصول با موفقیت حذف شد.",
+            message: "محصول با موفقیت حذف شد.",
           });
         } catch (error) {
           console.error(
@@ -2240,15 +2270,12 @@ export const Route = createFileRoute(
           return Response.json(
             {
               success: false,
-              error:
-                "حذف محصول انجام نشد.",
+              error: "حذف محصول انجام نشد.",
             },
-            {
-              status: 500,
-            },
+            { status: 500 },
           );
         }
-      },
+      }
     },
   },
 });
