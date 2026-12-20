@@ -63,3 +63,10 @@ tatus --short
 
 # Local archive
 yadakmotor.zip
+# SQLite
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

@@ -18,10 +18,14 @@ jobs:
           script: |
             set -e
             cd /var/www/yadakdiamond
-            git pull origin main
+
+            git restore package-lock.json
+            git pull --ff-only origin main
             git log -1 --oneline
+
             npm install
             npx drizzle-kit push
             npm run build
+
             pm2 reload yadakdiamond
             pm2 status
